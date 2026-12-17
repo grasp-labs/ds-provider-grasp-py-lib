@@ -169,14 +169,6 @@ class TestGraspIngressDatasetUnauthorized:
 class TestGraspFileDatasetUnsupported:
     """Tests for GraspFileDataset unsupported operations."""
 
-    def test_delete_raises_authorization_error(self) -> None:
-        """It raises AuthorizationError for delete operation."""
-        dataset = create_mock_file_dataset()
-        with pytest.raises(AuthorizationError) as exc_info:
-            dataset.delete()
-        assert "not authorized to delete" in str(exc_info.value)
-        assert exc_info.value.status_code == 403
-
     def test_update_raises_authorization_error(self) -> None:
         """It raises AuthorizationError for update operation."""
         dataset = create_mock_file_dataset()

@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import io
 from io import BytesIO
 from unittest.mock import MagicMock
 
+import pandas as pd
 import pytest
 from ds_resource_plugin_py_lib.common.resource.dataset.errors import CreateError
+from ds_resource_plugin_py_lib.common.resource.dataset.storage_format import DatasetStorageFormatType
 from ds_resource_plugin_py_lib.common.resource.errors import ResourceException
 from ds_resource_plugin_py_lib.common.resource.linked_service.errors import AuthorizationError, ConnectionError
+from ds_resource_plugin_py_lib.common.serde.serialize import PandasSerializer
 
 from ds_provider_grasp_py_lib.enums import ResourceType
 from tests.mocks import (
@@ -124,6 +128,7 @@ class TestGraspFileDatasetCreate:
     def test_create_writes_metadata_and_content_and_sets_output(self) -> None:
         """It delegates to metadata/content helpers and stores output as a DataFrame."""
         dataset = create_mock_file_dataset()
+        dataset.settings.create.content = io.BytesIO(b"x")
         dataset.input = create_test_dataframe(rows=1, with_valid_to=False)
         dataset._create_metadata = MagicMock(return_value={"id": "f1"})  # type: ignore[method-assign]
         dataset._upload_file_content = MagicMock(return_value=[{"id": "f1", "status": "ok"}])  # type: ignore[method-assign]
@@ -131,7 +136,7 @@ class TestGraspFileDatasetCreate:
         dataset.create()
 
         assert dataset._create_metadata.called
-        dataset._upload_file_content.assert_called_once_with({"id": "f1"})
+        dataset._upload_file_content.assert_called_once_with({"id": "f1"}, dataset.settings.create.content)
         assert dataset.output.iloc[0]["id"] == "f1"
 
     def test_create_raises_when_metadata_creation_fails(self) -> None:
@@ -142,6 +147,101 @@ class TestGraspFileDatasetCreate:
 
         with pytest.raises(CreateError):
             dataset.create()
+
+    def test_create_serializes_input_when_content_not_set(self) -> None:
+        """It serializes dataset.input into the upload when no content is configured."""
+        linked_service = create_mock_http_linked_service()
+        linked_service.connection.request.side_effect = [
+            MockHTTPResponse(json_data={"id": "f1"}),
+            MockHTTPResponse(json_data=[{"id": "f1"}]),
+        ]
+        serializer = PandasSerializer(format=DatasetStorageFormatType.CSV, kwargs={"index": False})
+        dataset = create_mock_file_dataset(linked_service=linked_service, serializer=serializer)
+        dataset.input = pd.DataFrame([{"a": 1}])
+
+        dataset.create()
+
+        put_call = linked_service.connection.request.call_args_list[1]
+        assert put_call.kwargs["method"] == "PUT"
+        assert put_call.kwargs["data"].getvalue() == b"a\n1\n"
+
+    def test_create_prefers_explicit_content_over_input(self) -> None:
+        """It uploads settings.create.content when provided."""
+        linked_service = create_mock_http_linked_service()
+        linked_service.connection.request.side_effect = [
+            MockHTTPResponse(json_data={"id": "f1"}),
+            MockHTTPResponse(json_data=[{"id": "f1"}]),
+        ]
+        dataset = create_mock_file_dataset(linked_service=linked_service)
+        dataset.settings.create.content = io.BytesIO(b"raw")
+        dataset.input = pd.DataFrame([{"a": 1}])
+
+        dataset.create()
+
+        assert linked_service.connection.request.call_args_list[1].kwargs["data"].getvalue() == b"raw"
+
+    def test_create_rejects_unsupported_serializer_output(self) -> None:
+        """It raises CreateError when the serializer returns neither str nor bytes."""
+        linked_service = create_mock_http_linked_service()
+        dataset = create_mock_file_dataset(linked_service=linked_service, serializer=lambda _obj: None)
+        dataset.input = pd.DataFrame([{"a": 1}])
+
+        with pytest.raises(CreateError):
+            dataset.create()
+
+        linked_service.connection.request.assert_not_called()
+
+    def test_create_wraps_serializer_errors_and_makes_no_request(self) -> None:
+        """It raises CreateError when serialization fails."""
+        linked_service = create_mock_http_linked_service()
+        serializer = PandasSerializer(format=DatasetStorageFormatType.CSV)
+        dataset = create_mock_file_dataset(linked_service=linked_service, serializer=serializer)
+        dataset.input = "not a dataframe"  # type: ignore[assignment]
+
+        with pytest.raises(CreateError):
+            dataset.create()
+
+        linked_service.connection.request.assert_not_called()
+
+    def test_create_accepts_bytes_from_serializer(self) -> None:
+        """It uploads bytes returned by the serializer unchanged."""
+        linked_service = create_mock_http_linked_service()
+        linked_service.connection.request.side_effect = [
+            MockHTTPResponse(json_data={"id": "f1"}),
+            MockHTTPResponse(json_data=[{"id": "f1"}]),
+        ]
+        dataset = create_mock_file_dataset(linked_service=linked_service, serializer=lambda _obj: b"\x01\x02")
+        dataset.input = pd.DataFrame([{"a": 1}])
+
+        dataset.create()
+
+        assert linked_service.connection.request.call_args_list[1].kwargs["data"].getvalue() == b"\x01\x02"
+
+    def test_create_rewinds_explicit_content(self) -> None:
+        """It uploads the whole explicit buffer even if it was already read."""
+        linked_service = create_mock_http_linked_service()
+        linked_service.connection.request.side_effect = [
+            MockHTTPResponse(json_data={"id": "f1"}),
+            MockHTTPResponse(json_data=[{"id": "f1"}]),
+        ]
+        dataset = create_mock_file_dataset(linked_service=linked_service)
+        buf = io.BytesIO(b"abc")
+        buf.read()
+        dataset.settings.create.content = buf
+
+        dataset.create()
+
+        assert linked_service.connection.request.call_args_list[1].kwargs["data"].read() == b"abc"
+
+    def test_create_without_content_or_input_fails_before_any_request(self) -> None:
+        """It raises CreateError without creating an orphan file record."""
+        linked_service = create_mock_http_linked_service()
+        dataset = create_mock_file_dataset(linked_service=linked_service)
+
+        with pytest.raises(CreateError):
+            dataset.create()
+
+        linked_service.connection.request.assert_not_called()
 
 
 class TestGraspFileDatasetInternals:
@@ -189,7 +289,7 @@ class TestGraspFileDatasetInternals:
         content = BytesIO(b'{"test":"4"}')
         dataset.settings.create.content = content
 
-        response_payload = dataset._upload_file_content({"id": "file-1"})
+        response_payload = dataset._upload_file_content({"id": "file-1"}, content)
 
         assert response_payload == {"ok": True}
         linked_service.connection.request.assert_called_once()
@@ -244,14 +344,6 @@ class TestGraspFileDatasetUnsupported:
         assert "not authorized to upsert" in str(exc_info.value)
         assert exc_info.value.status_code == 403
 
-    def test_delete_raises_authorization_error(self) -> None:
-        """It raises AuthorizationError for delete operation."""
-        dataset = create_mock_file_dataset()
-        with pytest.raises(AuthorizationError) as exc_info:
-            dataset.delete()
-        assert "not authorized to delete" in str(exc_info.value)
-        assert exc_info.value.status_code == 403
-
     def test_rename_raises_authorization_error(self) -> None:
         """It raises AuthorizationError for rename operation."""
         dataset = create_mock_file_dataset()
@@ -270,3 +362,116 @@ class TestGraspFileDatasetClose:
         dataset = create_mock_file_dataset(linked_service=linked_service)
         dataset.close()
         assert linked_service._closed is True
+
+
+class TestGraspFileDatasetCreateRollback:
+    """create() compensates when the content upload fails."""
+
+    def test_create_deletes_record_when_upload_fails(self) -> None:
+        linked_service = create_mock_http_linked_service()
+        linked_service.connection.request.side_effect = [
+            MockHTTPResponse(json_data={"id": "f1"}),
+            ResourceException(message="boom", status_code=500, details={}),
+            MockHTTPResponse(json_data={}),
+        ]
+        dataset = create_mock_file_dataset(linked_service=linked_service)
+        dataset.settings.create.content = io.BytesIO(b"x")
+
+        with pytest.raises(ResourceException):
+            dataset.create()
+
+        delete_call = linked_service.connection.request.call_args_list[2]
+        assert delete_call.kwargs["method"] == "DELETE"
+        assert delete_call.kwargs["url"].endswith("/f1/")
+
+    def test_rollback_failure_does_not_mask_original_error(self) -> None:
+        linked_service = create_mock_http_linked_service()
+        linked_service.connection.request.side_effect = [
+            MockHTTPResponse(json_data={"id": "f1"}),
+            ResourceException(message="upload failed", status_code=500, details={}),
+            RuntimeError("delete failed"),
+        ]
+        dataset = create_mock_file_dataset(linked_service=linked_service)
+        dataset.settings.create.content = io.BytesIO(b"x")
+
+        with pytest.raises(ResourceException, match="upload failed"):
+            dataset.create()
+
+
+class TestGraspFileDatasetDelete:
+    """Tests for GraspFileDataset delete operation."""
+
+    def test_delete_calls_api(self) -> None:
+        linked_service = create_mock_http_linked_service()
+        linked_service.connection.request.return_value = MockHTTPResponse(json_data={})
+        dataset = create_mock_file_dataset(linked_service=linked_service)
+        dataset.settings.delete.id = "f1"
+
+        dataset.delete()
+
+        call = linked_service.connection.request.call_args
+        assert call.kwargs["method"] == "DELETE"
+        assert call.kwargs["url"].endswith("/f1/")
+
+    def test_delete_requires_id(self) -> None:
+        from ds_resource_plugin_py_lib.common.resource.dataset.errors import DeleteError
+
+        linked_service = create_mock_http_linked_service()
+        dataset = create_mock_file_dataset(linked_service=linked_service)
+        with pytest.raises(DeleteError):
+            dataset.delete()
+        linked_service.connection.request.assert_not_called()
+
+    def test_delete_is_idempotent_on_404(self) -> None:
+        linked_service = create_mock_http_linked_service()
+        linked_service.connection.request.side_effect = ResourceException(message="nf", status_code=404, details={})
+        dataset = create_mock_file_dataset(linked_service=linked_service)
+        dataset.settings.delete.id = "f1"
+        dataset.delete()
+
+    def test_delete_propagates_other_errors(self) -> None:
+        linked_service = create_mock_http_linked_service()
+        linked_service.connection.request.side_effect = ResourceException(message="x", status_code=403, details={})
+        dataset = create_mock_file_dataset(linked_service=linked_service)
+        dataset.settings.delete.id = "f1"
+        with pytest.raises(ResourceException):
+            dataset.delete()
+
+    def test_create_sends_pending_true(self) -> None:
+        linked_service = create_mock_http_linked_service()
+        linked_service.connection.request.side_effect = [
+            MockHTTPResponse(json_data={"id": "f1"}),
+            MockHTTPResponse(json_data=[{"id": "f1"}]),
+        ]
+        dataset = create_mock_file_dataset(linked_service=linked_service)
+        dataset.settings.create.content = io.BytesIO(b"x")
+        dataset.create()
+        assert linked_service.connection.request.call_args_list[0].kwargs["json"]["pending"] is True
+
+    def test_non_http_failure_after_upload_does_not_roll_back(self) -> None:
+        linked_service = create_mock_http_linked_service()
+        linked_service.connection.request.side_effect = [
+            MockHTTPResponse(json_data={"id": "f1"}),
+            ValueError("not json"),
+        ]
+        dataset = create_mock_file_dataset(linked_service=linked_service)
+        dataset.settings.create.content = io.BytesIO(b"x")
+
+        with pytest.raises(ValueError):
+            dataset.create()
+
+        assert linked_service.connection.request.call_count == 2
+
+    def test_create_does_not_mutate_linked_service_headers(self) -> None:
+        linked_service = create_mock_http_linked_service()
+        linked_service.connection.request.side_effect = [
+            MockHTTPResponse(json_data={"id": "f1"}),
+            MockHTTPResponse(json_data=[{"id": "f1"}]),
+        ]
+        linked_service.settings.headers = {"Cookie": "a=b"}
+        dataset = create_mock_file_dataset(linked_service=linked_service)
+        dataset.settings.create.content = io.BytesIO(b"x")
+
+        dataset.create()
+
+        assert linked_service.settings.headers == {"Cookie": "a=b"}
