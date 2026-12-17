@@ -137,6 +137,22 @@ uv run pytest tests/test_example.py -v
 - **Pre-commit Hooks**: Automated code quality checks
 - **Docker Support**: Containerized build environment
 
+## Grasp File dataset
+
+`GraspFileDataset` reads, creates and deletes files through the Grasp File API
+(see `examples/03_dataset_file_read.py`, `04_dataset_file_create.py`,
+`05_dataset_file_delete.py`). `update`, `upsert`, `purge`, `list` and `rename`
+are not supported and raise `AuthorizationError` (403).
+
+- **create**: uploads `settings.create.content`, or, when omitted, `dataset.input`
+  serialized with the dataset's `serializer`. The file record is created as
+  `pending` (hidden from reads) and becomes visible once its content is uploaded.
+  If the upload fails the record is deleted, so a retry does not hit
+  `409 Conflict` on the unique `file_path` + `version`. If that cleanup also fails
+  the pending record blocks the path until the server purges it (~24 h).
+- **delete**: removes the file (metadata and content) given by
+  `settings.delete.id`. Idempotent: a 404 counts as already deleted.
+
 ## Requirements
 
 - Python 3.11+

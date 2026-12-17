@@ -13,12 +13,13 @@ from __future__ import annotations
 
 import logging
 import uuid
-from io import BytesIO
 
 import pandas as pd
 from ds_common_logger_py_lib import Logger
 from ds_protocol_http_py_lib import HttpLinkedService, HttpLinkedServiceSettings
 from ds_protocol_http_py_lib.enums import AuthType
+from ds_resource_plugin_py_lib.common.resource.dataset.storage_format import DatasetStorageFormatType
+from ds_resource_plugin_py_lib.common.serde.serialize import PandasSerializer
 from ds_provider_grasp_py_lib.dataset.file import (
     CreateSettings,
     GraspFileDataset,
@@ -65,10 +66,12 @@ def main() -> None:
                 description="test example4",
                 file_path="test4",
                 version="v1.0.0",
-                content = BytesIO(pd.DataFrame([{"test": "4"}]).to_json(orient="records").encode())
             )
         ),
+        serializer=PandasSerializer(format=DatasetStorageFormatType.JSON, kwargs={"orient": "records"}),
     )
+    # Record and content are created in a single create() call from the input.
+    dataset.input = pd.DataFrame([{"test": "4"}])
     dataset.linked_service.connect()
     dataset.create()
     logger.info(f"Successfully performed create operation")
